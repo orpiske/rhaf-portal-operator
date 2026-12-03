@@ -4,6 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.19.0
+  labels:
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: rhaf-portal
   name: rhafmcpservers.rhaf.ai.redhat.com
 spec:
   group: rhaf.ai.redhat.com
@@ -54,6 +57,21 @@ spec:
                 description: Address is the endpoint address reachable by Core.
                 minLength: 1
                 type: string
+              credentialBindings:
+                description: CredentialBindings references binding IDs already configured
+                  in Core.
+                properties:
+                  discovery:
+                    description: Discovery is the ID of the binding used for endpoint
+                      discovery.
+                    minLength: 1
+                    type: string
+                  invocation:
+                    description: Invocation is the ID of the binding used for endpoint
+                      invocation.
+                    minLength: 1
+                    type: string
+                type: object
               discoveryCredentialBindingID:
                 description: |-
                   DiscoveryCredentialBindingID identifies the credential binding used for

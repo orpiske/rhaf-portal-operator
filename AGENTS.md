@@ -6,9 +6,8 @@ These guidelines use conventions from [Wanaku](https://github.com/wanaku-ai/wana
 
 RHAF Portal Operator is the Go operator for RHAF Portal Core on Kubernetes and
 OpenShift. It provides a cluster-scoped `RHAFPortalCore` CRD and a namespaced
-`RHAFMCPServer` CRD, their generated RBAC, the Core workload controller, a
-finalizer-only MCP server controller, and health endpoints.
-Endpoint-registration reconciliation follows in a later issue.
+`RHAFMCPServer` CRD, their generated RBAC, the Core workload controller,
+an MCP server registration controller, and health endpoints.
 
 - Module: `github.com/rhaf-ai/rhaf-portal-operator`.
 - Go version: read `go.mod`.

@@ -25,6 +25,10 @@ type RHAFMCPServerSpec struct {
 	// +optional
 	Labels map[string]string `json:"labels,omitempty"`
 
+	// CredentialBindings references binding IDs already configured in Core.
+	// +optional
+	CredentialBindings *CredentialBindings `json:"credentialBindings,omitempty"`
+
 	// DiscoveryCredentialBindingID identifies the credential binding used for
 	// endpoint discovery.
 	// +optional
@@ -34,6 +38,19 @@ type RHAFMCPServerSpec struct {
 	// endpoint invocation.
 	// +optional
 	InvocationCredentialBindingID string `json:"invocationCredentialBindingID,omitempty"`
+}
+
+// CredentialBindings selects configured binding IDs for an MCP endpoint.
+type CredentialBindings struct {
+	// Discovery is the ID of the binding used for endpoint discovery.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Discovery string `json:"discovery,omitempty"`
+
+	// Invocation is the ID of the binding used for endpoint invocation.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Invocation string `json:"invocation,omitempty"`
 }
 
 // RHAFMCPServerStatus defines the observed state of RHAFMCPServer.
@@ -51,6 +68,7 @@ type RHAFMCPServerStatus struct {
 }
 
 // +kubebuilder:object:root=true
+// +kubebuilder:metadata:labels="app.kubernetes.io/part-of=rhaf-portal"
 // +kubebuilder:resource:scope=Namespaced,shortName=rhafmcp
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Registered",type=string,JSONPath=`.status.conditions[?(@.type=="Registered")].status`

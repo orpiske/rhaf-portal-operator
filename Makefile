@@ -92,7 +92,10 @@ generate: $(CONTROLLER_GEN) $(GOIMPORT)
 manifests: $(CONTROLLER_GEN)
 	$(CONTROLLER_GEN) crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
 	$(CONTROLLER_GEN) rbac:roleName=manager-role paths="./controllers/..." output:rbac:artifacts:config=config/rbac
-	cp config/crd/bases/*.yaml $(HELM_CHART)/crds/
+	# Helm installs files in crds/ verbatim. Add its label only to the chart copies.
+	for crd in config/crd/bases/*.yaml; do \
+		awk '{print} /^  labels:$$/ {print "    app.kubernetes.io/managed-by: Helm"}' "$$crd" > "$(HELM_CHART)/crds/$${crd##*/}" || exit 1; \
+	done
 
 helm-lint:
 	$(HELM) lint $(HELM_CHART)

@@ -5,12 +5,15 @@ package controllers
 
 import (
 	"context"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	rhafv1alpha1 "github.com/rhaf-ai/rhaf-portal-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -123,23 +126,63 @@ func TestReconcileCoreCreatesWorkload(t *testing.T) {
 	actual := getCore(t, kubeClient, core.Name)
 	assertCondition(t, actual, rhafv1alpha1.ConditionConfigValid, metav1.ConditionTrue, reasonValid)
 	assertCondition(t, actual, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonUnavailable)
-	if !containsString(actual.Finalizers, finalizerName) {
+	if !slices.Contains(actual.Finalizers, finalizerName) {
 		t.Errorf("finalizers = %v, want %q", actual.Finalizers, finalizerName)
 	}
 }
 
-func TestReconcileCoreDoesNotUpdateExistingPVC(t *testing.T) {
+func assertOperatorLabels(t *testing.T, kind string, labels map[string]string) {
+	t.Helper()
+	if labels["app.kubernetes.io/managed-by"] != "rhaf-portal-operator" || labels["app.kubernetes.io/part-of"] != "rhaf-portal" {
+		t.Errorf("%s labels = %v", kind, labels)
+	}
+}
+
+func TestCoreWorkloadLabels(t *testing.T) {
+	core := testCore()
+	core.Spec.PodLabels = map[string]string{"app.kubernetes.io/part-of": "other"}
+	r, kube := newCoreReconciler(t, core)
+	reconcileCore(t, r, core)
+	for _, item := range []struct {
+		name string
+		obj  client.Object
+	}{
+		{coreDeploymentName, &appsv1.Deployment{}},
+		{coreManagementServiceName, &corev1.Service{}},
+		{coreMCPServiceName, &corev1.Service{}},
+		{coreManagementServiceName, &networkingv1.Ingress{}},
+		{coreMCPServiceName, &networkingv1.Ingress{}},
+		{coreDataPVCName, &corev1.PersistentVolumeClaim{}},
+	} {
+		if !exists(t, kube, item.name, item.obj) {
+			t.Fatalf("missing %T %s", item.obj, item.name)
+		}
+		assertOperatorLabels(t, item.name, item.obj.GetLabels())
+		if deploy, ok := item.obj.(*appsv1.Deployment); ok {
+			assertOperatorLabels(t, "pod template", deploy.Spec.Template.Labels)
+		}
+	}
+}
+
+func TestReconcileCoreLabelsExistingPVC(t *testing.T) {
 	core := testCore()
 	existing := newDataPVC(core, "test")
 	existing.Labels = map[string]string{"kept": "true"}
-	reconciler, kubeClient := newCoreReconciler(t, core, existing)
-
+	existing.Spec.VolumeName = "already-bound"
+	reconciler, kube := newCoreReconciler(t, core, existing)
 	reconcileCore(t, reconciler, core)
 
 	pvc := &corev1.PersistentVolumeClaim{}
-	exists(t, kubeClient, "rhaf-core-data", pvc)
-	if pvc.Labels["kept"] != "true" {
-		t.Errorf("existing pvc was modified: %v", pvc.Labels)
+	exists(t, kube, coreDataPVCName, pvc)
+	assertOperatorLabels(t, "existing PVC", pvc.Labels)
+	if pvc.Labels["kept"] != "true" || !reflect.DeepEqual(pvc.Spec, existing.Spec) || len(pvc.OwnerReferences) != 0 {
+		t.Fatalf("unexpected changes to retained PVC: %+v", pvc)
+	}
+	version := pvc.ResourceVersion
+	reconcileCore(t, reconciler, core)
+	exists(t, kube, coreDataPVCName, pvc)
+	if pvc.ResourceVersion != version {
+		t.Fatal("reconciling an already labeled PVC rewrote it")
 	}
 }
 

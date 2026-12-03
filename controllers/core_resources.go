@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	rhafv1alpha1 "github.com/rhaf-ai/rhaf-portal-operator/api/v1alpha1"
@@ -15,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -43,6 +45,14 @@ const (
 	configFileMode             = int32(0o444)
 )
 
+// Track the fields from the CR on the Deployment so a later reconcile can
+// remove them without dropping other metadata from the pod template.
+const (
+	managedPodLabelsAnnotation      = "rhaf.ai.redhat.com/managed-pod-labels"
+	managedPodAnnotationsAnnotation = "rhaf.ai.redhat.com/managed-pod-annotations"
+	managedEnvAnnotation            = "rhaf.ai.redhat.com/managed-env"
+)
+
 // Probe settings. Every field is explicit so API server defaults do not cause an
 // update on every reconcile.
 const (
@@ -62,20 +72,30 @@ func coreSelectorLabels() map[string]string {
 	}
 }
 
-func coreLabels(core *rhafv1alpha1.RHAFPortalCore) map[string]string {
-	labels := coreSelectorLabels()
-	instance := core.Name
-	if len(instance) > validation.LabelValueMaxLength {
-		// A CR name can be longer than the Kubernetes label value limit.
-		const digestLength = 6
-		digest := sha256.Sum256([]byte(instance))
-		prefix := strings.TrimRight(instance[:validation.LabelValueMaxLength-2*digestLength-1], ".-")
-		instance = prefix + "-" + hex.EncodeToString(digest[:digestLength])
+// OperatorLabels returns the common labels for Kubernetes resources managed by the operator.
+func OperatorLabels() map[string]string {
+	return map[string]string{
+		"app.kubernetes.io/managed-by": "rhaf-portal-operator",
+		"app.kubernetes.io/part-of":    "rhaf-portal",
 	}
-	labels["app.kubernetes.io/instance"] = instance
-	labels["app.kubernetes.io/managed-by"] = "rhaf-portal-operator"
+}
 
-	return labels
+func coreLabels(core *rhafv1alpha1.RHAFPortalCore) map[string]string {
+	result := labels.Merge(coreSelectorLabels(), OperatorLabels())
+	result["app.kubernetes.io/instance"] = shortenLabel(core.Name)
+
+	return result
+}
+
+func shortenLabel(value string) string {
+	if len(value) <= validation.LabelValueMaxLength {
+		return value
+	}
+	const digestLength = 6
+	digest := sha256.Sum256([]byte(value))
+	prefix := strings.TrimRight(value[:validation.LabelValueMaxLength-2*digestLength-1], ".-")
+
+	return prefix + "-" + hex.EncodeToString(digest[:digestLength])
 }
 
 func managementPort(core *rhafv1alpha1.RHAFPortalCore) int32 {
@@ -117,10 +137,7 @@ func wanakuConfigHash(content string) string {
 // mutateDeployment sets the operator-managed fields of the Core Deployment in place.
 // Fields defaulted by the API server are preserved so repeated reconciles do not update.
 func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPortalCore, configHash string) {
-	if deployment.Labels == nil {
-		deployment.Labels = map[string]string{}
-	}
-	maps.Copy(deployment.Labels, coreLabels(core))
+	deployment.Labels = labels.Merge(deployment.Labels, coreLabels(core))
 
 	if deployment.Spec.Selector == nil {
 		deployment.Spec.Selector = &metav1.LabelSelector{MatchLabels: coreSelectorLabels()}
@@ -130,10 +147,11 @@ func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPort
 	deployment.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 
 	template := &deployment.Spec.Template
-	if template.Labels == nil {
-		template.Labels = map[string]string{}
-	}
-	maps.Copy(template.Labels, coreLabels(core))
+	podLabels := maps.Clone(core.Spec.PodLabels)
+	delete(podLabels, appsv1.DefaultDeploymentUniqueLabelKey)
+	template.Labels = applyPodMetadata(deployment, managedPodLabelsAnnotation, template.Labels, podLabels)
+	template.Annotations = applyPodMetadata(deployment, managedPodAnnotationsAnnotation, template.Annotations, core.Spec.PodAnnotations)
+	template.Labels = labels.Merge(template.Labels, coreLabels(core))
 	if core.Spec.WanakuConfig != nil {
 		if template.Annotations == nil {
 			template.Annotations = map[string]string{}
@@ -141,6 +159,9 @@ func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPort
 		template.Annotations[wanakuConfigHashAnnotation] = configHash
 	} else {
 		delete(template.Annotations, wanakuConfigHashAnnotation)
+		if len(template.Annotations) == 0 {
+			template.Annotations = nil
+		}
 	}
 
 	template.Spec.Volumes = coreVolumes(core)
@@ -153,7 +174,68 @@ func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPort
 		template.Spec.Containers = append(template.Spec.Containers, corev1.Container{Name: coreContainerName})
 		index = len(template.Spec.Containers) - 1
 	}
-	mutateCoreContainer(&template.Spec.Containers[index], core)
+	container := &template.Spec.Containers[index]
+	mutateCoreContainer(container, core)
+	if len(core.Spec.Env) > 0 {
+		container.Env = coreEnvironment(core.Spec.Env)
+		setDeploymentAnnotation(deployment, managedEnvAnnotation, "true")
+	} else if deployment.Annotations[managedEnvAnnotation] != "" {
+		container.Env = nil
+		setDeploymentAnnotation(deployment, managedEnvAnnotation, "")
+	}
+}
+
+// applyPodMetadata replaces the keys previously managed from the CR. Kubernetes
+// metadata keys cannot contain commas, so the sorted key list is unambiguous.
+func applyPodMetadata(deployment *appsv1.Deployment, annotation string, current, desired map[string]string) map[string]string {
+	for key := range strings.SplitSeq(deployment.Annotations[annotation], ",") {
+		delete(current, key)
+	}
+	if len(desired) > 0 && current == nil {
+		current = make(map[string]string, len(desired))
+	}
+	maps.Copy(current, desired)
+	setDeploymentAnnotation(deployment, annotation, strings.Join(slices.Sorted(maps.Keys(desired)), ","))
+	if len(current) == 0 {
+		return nil
+	}
+
+	return current
+}
+
+func setDeploymentAnnotation(deployment *appsv1.Deployment, key, value string) {
+	if value == "" {
+		delete(deployment.Annotations, key)
+		if len(deployment.Annotations) == 0 {
+			deployment.Annotations = nil
+		}
+
+		return
+	}
+	if deployment.Annotations == nil {
+		deployment.Annotations = map[string]string{}
+	}
+	deployment.Annotations[key] = value
+}
+
+func coreEnvironment(env []corev1.EnvVar) []corev1.EnvVar {
+	result := make([]corev1.EnvVar, len(env))
+	for i := range env {
+		env[i].DeepCopyInto(&result[i])
+		source := result[i].ValueFrom
+		if source == nil {
+			continue
+		}
+		// Match pod defaults so API-server defaulting does not trigger updates.
+		if source.FieldRef != nil && source.FieldRef.APIVersion == "" {
+			source.FieldRef.APIVersion = "v1"
+		}
+		if source.ResourceFieldRef != nil && source.ResourceFieldRef.Divisor.IsZero() {
+			source.ResourceFieldRef.Divisor = *resource.NewQuantity(1, resource.DecimalSI)
+		}
+	}
+
+	return result
 }
 
 func containerIndex(containers []corev1.Container, name string) int {
@@ -251,10 +333,7 @@ func healthProbe(failureThreshold int32) *corev1.Probe {
 
 // mutateService sets the operator-managed fields of an internal Core Service in place.
 func mutateService(service *corev1.Service, core *rhafv1alpha1.RHAFPortalCore, portName string, port int32) {
-	if service.Labels == nil {
-		service.Labels = map[string]string{}
-	}
-	maps.Copy(service.Labels, coreLabels(core))
+	service.Labels = labels.Merge(service.Labels, coreLabels(core))
 	service.Spec.Type = corev1.ServiceTypeClusterIP
 	service.Spec.Selector = coreSelectorLabels()
 	service.Spec.Ports = []corev1.ServicePort{{

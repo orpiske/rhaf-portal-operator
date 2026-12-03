@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -22,7 +23,11 @@ import (
 func testCore() *rhafv1alpha1.RHAFPortalCore {
 	return &rhafv1alpha1.RHAFPortalCore{
 		ObjectMeta: metav1.ObjectMeta{Name: "example.core", UID: "core-uid"},
-		Spec:       rhafv1alpha1.RHAFPortalCoreSpec{Image: "quay.io/rhaf-ai/rhaf-portal-core:1.0"},
+		Spec: rhafv1alpha1.RHAFPortalCoreSpec{
+			Image:      "quay.io/rhaf-ai/rhaf-portal-core:1.0",
+			Management: rhafv1alpha1.RHAFPortalCoreManagementSpec{Ingress: &rhafv1alpha1.RHAFPortalCoreIngressSpec{Hosts: []string{"management.example.test"}}},
+			MCP:        rhafv1alpha1.RHAFPortalCoreMCPSpec{Ingress: &rhafv1alpha1.RHAFPortalCoreIngressSpec{Hosts: []string{"mcp.example.test"}}},
+		},
 	}
 }
 
@@ -299,5 +304,71 @@ func TestMutateDeploymentHonorsExplicitSeccompProfile(t *testing.T) {
 	}
 	if container := coreContainer(t, deployment); container.SecurityContext.SeccompProfile != nil {
 		t.Errorf("container seccomp profile = %+v, want inherited from the pod", container.SecurityContext.SeccompProfile)
+	}
+}
+
+func TestMutateDeploymentPodConfiguration(t *testing.T) {
+	const existingKey = "platform.example.com/existing"
+	const customKey = "platform.example.com/custom"
+	core := testCore()
+	core.Spec.Env = []corev1.EnvVar{
+		{Name: "LOG_LEVEL", Value: "debug"},
+		{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "core-secret"}, Key: "token",
+		}}},
+		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		{Name: "MEMORY_LIMIT", ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}}},
+	}
+	core.Spec.PodLabels = map[string]string{customKey: "before", "app.kubernetes.io/name": "wrong", "pod-template-hash": "wrong"}
+	core.Spec.PodAnnotations = map[string]string{customKey: "before", wanakuConfigHashAnnotation: "wrong"}
+	core.Spec.WanakuConfig = &rhafv1alpha1.RHAFPortalCoreWanakuConfigSpec{}
+	deployment := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{existingKey: "keep"}, Annotations: map[string]string{existingKey: "keep"},
+		},
+	}}}
+
+	mutateDeployment(deployment, core, "real-hash")
+	template := &deployment.Spec.Template
+	env := coreContainer(t, deployment).Env
+	if len(env) != 4 || env[0].Name != "LOG_LEVEL" || env[0].Value != "debug" ||
+		env[1].ValueFrom.SecretKeyRef.Name != "core-secret" || env[1].ValueFrom.SecretKeyRef.Key != "token" ||
+		env[2].ValueFrom.FieldRef.APIVersion != "v1" || env[3].ValueFrom.ResourceFieldRef.Divisor.Cmp(resource.MustParse("1")) != 0 {
+		t.Fatalf("container environment = %+v", env)
+	}
+	if core.Spec.Env[2].ValueFrom.FieldRef.APIVersion != "" || !core.Spec.Env[3].ValueFrom.ResourceFieldRef.Divisor.IsZero() {
+		t.Fatal("rendering the environment changed the Core spec")
+	}
+	if template.Labels[customKey] != "before" || template.Labels["app.kubernetes.io/name"] != "rhaf-portal-core" ||
+		template.Labels["pod-template-hash"] != "" || template.Annotations[customKey] != "before" ||
+		template.Annotations[wanakuConfigHashAnnotation] != "real-hash" {
+		t.Fatalf("pod labels = %v, pod annotations = %v", template.Labels, template.Annotations)
+	}
+
+	stable := deployment.DeepCopy()
+	mutateDeployment(deployment, core, "real-hash")
+	if !reflect.DeepEqual(stable, deployment) {
+		t.Fatal("reconciling the same pod configuration changed the deployment")
+	}
+
+	core.Spec.Env[0].Value = "info"
+	core.Spec.PodLabels[customKey] = "after"
+	delete(core.Spec.PodAnnotations, customKey)
+	mutateDeployment(deployment, core, "real-hash")
+	if coreContainer(t, deployment).Env[0].Value != "info" || template.Labels[customKey] != "after" || template.Annotations[customKey] != "" {
+		t.Fatal("changed pod configuration did not replace the previous values")
+	}
+
+	core.Spec.Env = nil
+	core.Spec.PodLabels = nil
+	core.Spec.PodAnnotations = nil
+	core.Spec.WanakuConfig = nil
+	mutateDeployment(deployment, core, "")
+	if len(coreContainer(t, deployment).Env) != 0 || template.Labels[customKey] != "" ||
+		template.Annotations[wanakuConfigHashAnnotation] != "" {
+		t.Fatal("removed configuration remained on the pod template")
+	}
+	if template.Labels[existingKey] != "keep" || template.Annotations[existingKey] != "keep" {
+		t.Fatal("reconciling custom pod metadata removed unrelated metadata")
 	}
 }

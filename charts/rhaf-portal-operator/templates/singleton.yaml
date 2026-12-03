@@ -1,0 +1,46 @@
+{{- /* Admission is prospective. Check for deployments from releases that predate the singleton binding. */ -}}
+{{- if not (lookup "rbac.authorization.k8s.io/v1" "ClusterRoleBinding" "" "rhaf-portal-operator.rhaf.ai.redhat.com") }}
+{{- $name := include "rhaf-portal-operator.fullname" . }}
+{{- range (lookup "apps/v1" "Deployment" "" "").items }}
+{{- if and (eq (index (.metadata.labels | default dict) "app.kubernetes.io/name") "rhaf-portal-operator") (or (ne .metadata.namespace $.Release.Namespace) (ne .metadata.name $name)) }}
+{{- fail (printf "RHAF Portal Operator is already installed at %s/%s" .metadata.namespace .metadata.name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    {{- include "rhaf-portal-operator.releaseLabels" . | nindent 4 }}
+  name: singleton.rhaf.ai.redhat.com
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/name: rhaf-portal-operator
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  validations:
+    # The cluster-wide binding's immutable roleRef reserves one Deployment name and namespace.
+    - expression: params.roleRef.name == object.metadata.name + '.' + request.namespace
+      message: Only the Deployment reserved by the RHAF Portal Operator installation may use this label.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    {{- include "rhaf-portal-operator.releaseLabels" . | nindent 4 }}
+  name: singleton.rhaf.ai.redhat.com
+spec:
+  policyName: singleton.rhaf.ai.redhat.com
+  paramRef:
+    name: rhaf-portal-operator.rhaf.ai.redhat.com
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]

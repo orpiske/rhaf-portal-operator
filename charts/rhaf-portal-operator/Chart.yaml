@@ -2,5 +2,6 @@ apiVersion: v2
 name: rhaf-portal-operator
 description: RHAF Portal Operator development deployment
 type: application
+kubeVersion: ">=1.30.0-0"
 version: 0.1.0
 appVersion: 0.1.0

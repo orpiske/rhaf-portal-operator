@@ -5,44 +5,31 @@ package controllers
 
 import (
 	"context"
-	"slices"
+	"maps"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const finalizerName = "rhaf.ai.redhat.com/finalizer"
 
-func reconcileFinalizer(ctx context.Context, kubeClient client.Client, object client.Object) error {
-	if object.GetDeletionTimestamp().IsZero() {
-		if !containsString(object.GetFinalizers(), finalizerName) {
-			object.SetFinalizers(append(object.GetFinalizers(), finalizerName))
-
+// reconcileResourceMetadata applies common labels and the finalizer in a single update.
+func reconcileResourceMetadata(ctx context.Context, kubeClient client.Client, object client.Object) error {
+	if !object.GetDeletionTimestamp().IsZero() {
+		if controllerutil.RemoveFinalizer(object, finalizerName) {
 			return kubeClient.Update(ctx, object)
 		}
 
 		return nil
 	}
 
-	if containsString(object.GetFinalizers(), finalizerName) {
-		object.SetFinalizers(removeString(object.GetFinalizers(), finalizerName))
-
-		return kubeClient.Update(ctx, object)
+	desired := labels.Merge(object.GetLabels(), OperatorLabels())
+	addedFinalizer := controllerutil.AddFinalizer(object, finalizerName)
+	if !addedFinalizer && maps.Equal(object.GetLabels(), desired) {
+		return nil
 	}
+	object.SetLabels(desired)
 
-	return nil
-}
-
-func containsString(values []string, value string) bool {
-	return slices.Contains(values, value)
-}
-
-func removeString(values []string, value string) []string {
-	result := values[:0]
-	for _, candidate := range values {
-		if candidate != value {
-			result = append(result, candidate)
-		}
-	}
-
-	return result
+	return kubeClient.Update(ctx, object)
 }

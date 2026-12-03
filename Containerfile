@@ -7,6 +7,7 @@ RUN go mod download
 COPY api/ api/
 COPY controllers/ controllers/
 COPY cmd/ cmd/
+COPY internal/ internal/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \
     -o /out/rhaf-portal-operator ./cmd/rhaf-portal-operator
 

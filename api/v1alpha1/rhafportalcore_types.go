@@ -28,20 +28,31 @@ type RHAFPortalCoreSpec struct {
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
+	// Env sets environment variables for the Core container, in declaration order.
+	// +optional
+	// +listType=atomic
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// PodLabels adds labels to Core pods. Operator-managed labels take precedence.
+	// +optional
+	PodLabels map[string]string `json:"podLabels,omitempty"`
+
+	// PodAnnotations adds annotations to Core pods. Operator-managed annotations take precedence.
+	// +optional
+	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
+
 	// Storage configures the persistent data volume used by the Core runtime.
 	// +optional
 	// +kubebuilder:default={}
 	Storage RHAFPortalCoreStorageSpec `json:"storage,omitempty"`
 
 	// Management configures the internal management listener.
-	// +optional
-	// +kubebuilder:default={}
-	Management RHAFPortalCoreManagementSpec `json:"management,omitempty"`
+	// +required
+	Management RHAFPortalCoreManagementSpec `json:"management"`
 
 	// MCP configures the internal MCP listener.
-	// +optional
-	// +kubebuilder:default={}
-	MCP RHAFPortalCoreMCPSpec `json:"mcp,omitempty"`
+	// +required
+	MCP RHAFPortalCoreMCPSpec `json:"mcp"`
 
 	// WanakuConfig references a ConfigMap key with the Wanaku bootstrap YAML.
 	// The operator mounts it read-only and passes it to Core with --wanaku-config.
@@ -67,6 +78,10 @@ type RHAFPortalCoreManagementSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
+
+	// Ingress configures external HTTPS access to the Core management Service.
+	// +required
+	Ingress *RHAFPortalCoreIngressSpec `json:"ingress"`
 }
 
 // RHAFPortalCoreMCPSpec configures the Core MCP listener.
@@ -77,6 +92,45 @@ type RHAFPortalCoreMCPSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
+
+	// Ingress configures external HTTPS access to the Core MCP Service.
+	// +required
+	Ingress *RHAFPortalCoreIngressSpec `json:"ingress"`
+}
+
+// RHAFPortalCoreIngressSpec configures external access to one Core Service.
+// +kubebuilder:validation:XValidation:rule="(has(self.enabled) && !self.enabled) || (has(self.hosts) && size(self.hosts) > 0)",message="at least one host is required when ingress is enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.secretName) || (has(self.hosts) && size(self.hosts) > 0)",message="hosts are required when tls.secretName is set"
+type RHAFPortalCoreIngressSpec struct {
+	// Enabled controls whether the operator creates an Ingress. It defaults to true.
+	// +optional
+	// +kubebuilder:default=true
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ClassName selects the IngressClass. Omit it to use the cluster default.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	ClassName *string `json:"className,omitempty"`
+
+	// Hosts lists the DNS names accepted by this Ingress. An enabled Ingress requires at least one.
+	// +optional
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +listType=set
+	Hosts []string `json:"hosts,omitempty"`
+
+	// TLS optionally overrides the ingress controller's default certificate.
+	// +optional
+	TLS *RHAFPortalCoreIngressTLSSpec `json:"tls,omitempty"`
+}
+
+// RHAFPortalCoreIngressTLSSpec selects a certificate for the Ingress.
+type RHAFPortalCoreIngressTLSSpec struct {
+	// SecretName selects a TLS Secret in the Core workload namespace. Omit it
+	// to use the ingress controller's default certificate.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	SecretName *string `json:"secretName,omitempty"`
 }
 
 // RHAFPortalCoreWanakuConfigSpec selects the Wanaku bootstrap configuration source.
@@ -132,16 +186,19 @@ type RHAFPortalCoreStatus struct {
 
 // Condition type names shared by RHAF resources.
 const (
-	ConditionConfigValid       = "ConfigValid"
-	ConditionRegistered        = "Registered"
-	ConditionFresh             = "Fresh"
-	ConditionUpstreamAvailable = "UpstreamAvailable"
-	ConditionPresentationReady = "PresentationReady"
-	ConditionOLSReady          = "OLSReady"
-	ConditionCoreAvailable     = "CoreAvailable"
+	ConditionConfigValid                 = "ConfigValid"
+	ConditionRegistered                  = "Registered"
+	ConditionFresh                       = "Fresh"
+	ConditionUpstreamAvailable           = "UpstreamAvailable"
+	ConditionPresentationReady           = "PresentationReady"
+	ConditionOLSReady                    = "OLSReady"
+	ConditionCoreAvailable               = "CoreAvailable"
+	ConditionIngressConfigured           = "IngressConfigured"
+	ConditionManagementIngressConfigured = "ManagementIngressConfigured"
 )
 
 // +kubebuilder:object:root=true
+// +kubebuilder:metadata:labels="app.kubernetes.io/part-of=rhaf-portal"
 // +kubebuilder:resource:scope=Cluster,shortName=rhafcore
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="PresentationReady")].status`

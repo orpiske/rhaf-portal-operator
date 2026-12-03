@@ -23,6 +23,14 @@ rules:
   - watch
 - apiGroups:
   - ""
+  resourceNames:
+  - rhaf-core-data
+  resources:
+  - persistentvolumeclaims
+  verbs:
+  - patch
+- apiGroups:
+  - ""
   resources:
   - pods
   verbs:
@@ -44,6 +52,24 @@ rules:
   - apps
   resources:
   - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - ingressclasses
+  verbs:
+  - list
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - ingresses
   verbs:
   - create
   - delete

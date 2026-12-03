@@ -1,11 +1,13 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "rhaf-portal-operator.fullname" . }}
+  labels:
+    {{- include "rhaf-portal-operator.releaseLabels" . | nindent 4 }}
+  name: rhaf-portal-operator.rhaf.ai.redhat.com
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "rhaf-portal-operator.fullname" . }}
+  name: {{ include "rhaf-portal-operator.fullname" . }}.{{ .Release.Namespace }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "rhaf-portal-operator.serviceAccountName" . }}
@@ -14,6 +16,8 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  labels:
+    {{- include "rhaf-portal-operator.releaseLabels" . | nindent 4 }}
   name: {{ include "rhaf-portal-operator.fullname" . }}-workload
   namespace: {{ .Release.Namespace }}
 roleRef:

@@ -3,7 +3,8 @@ kind: Deployment
 metadata:
   name: {{ include "rhaf-portal-operator.fullname" . }}
   labels:
-    app.kubernetes.io/name: {{ include "rhaf-portal-operator.name" . }}
+    {{- include "rhaf-portal-operator.releaseLabels" . | nindent 4 }}
+    app.kubernetes.io/name: rhaf-portal-operator
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   replicas: 1
@@ -16,6 +17,7 @@ spec:
   template:
     metadata:
       labels:
+        {{- include "rhaf-portal-operator.releaseLabels" . | nindent 8 }}
         app.kubernetes.io/name: {{ include "rhaf-portal-operator.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:

@@ -8,7 +8,49 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 )
+
+func TestDecodeMCPServerWithCredentialBindings(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("register RHAF types: %v", err)
+	}
+
+	const manifest = `apiVersion: rhaf.ai.redhat.com/v1alpha1
+kind: RHAFMCPServer
+metadata:
+  name: kafka-dev-mcp
+  namespace: kafka-dev-environment
+spec:
+  address: http://kafka-mcp.kafka-dev.svc:8080/mcp
+  namespaceBase: kafka-dev
+  labels:
+    rhaf.portal/product-id: kafka
+  credentialBindings:
+    discovery: kafka-discovery
+    invocation: kafka-invocation
+`
+
+	decoder := serializer.NewCodecFactory(scheme, serializer.EnableStrict).UniversalDeserializer()
+	server := &RHAFMCPServer{}
+	if _, _, err := decoder.Decode([]byte(manifest), nil, server); err != nil {
+		t.Fatalf("decode RHAFMCPServer manifest: %v", err)
+	}
+
+	want := CredentialBindings{Discovery: "kafka-discovery", Invocation: "kafka-invocation"}
+	if server.Spec.CredentialBindings == nil || *server.Spec.CredentialBindings != want {
+		t.Fatalf("decoded binding references = %+v, want %+v", server.Spec.CredentialBindings, want)
+	}
+
+	copy := server.DeepCopy()
+	copy.Spec.CredentialBindings.Discovery = "another-binding"
+	if *server.Spec.CredentialBindings != want {
+		t.Fatal("changing the binding references in a deep copy modified the original")
+	}
+}
 
 func TestNamespaceBasePattern(t *testing.T) {
 	pattern := regexp.MustCompile(NamespaceBasePattern)

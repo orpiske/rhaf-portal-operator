@@ -1,14 +1,15 @@
 # RHAF Portal Operator
 
 RHAF Portal Operator manages [RHAF Portal Core](https://github.com/rhaf-ai/rhaf-portal-core)
-on Kubernetes and OpenShift. It defines a cluster-scoped installation resource
-and namespaced MCP endpoint resources. The installation controller runs the
-Core workload. Endpoint registration reconciliation follows in a later task.
+in Kubernetes. The rhaf-portal-operator and rhaf-portal-core are deployed to a single namespace,
+while the RHAFMCPServer can be deployed to any namespace.
 
-This repository owns the Go operator and its container image. Core owns the Rust
+RHAF Portal Core is shortened to `Core`.
+
+This repository owns the Go operator and its container image. RHAF Portal Core owns the Rust
 runtime. The UI and shared test infrastructure belong in separate repositories.
 
-## Build and run
+## Build
 
 Install Make and the Go version specified in `go.mod`.
 
@@ -20,10 +21,9 @@ make check
 ```
 
 `make build` writes `build/rhaf-portal-operator`. `make test` runs Go tests and
-`go vet`. Integration and end-to-end tests will be added with workload
-reconciliation.
+`go vet`. To check against a running Core, see [Verify the lifecycle API](#verify-the-lifecycle-api).
 
-Generate the API artifacts after changing API markers or types:
+Generate the API artifacts after changing API files or types:
 
 ```bash
 make generate
@@ -33,28 +33,30 @@ make manifests
 Generated CRDs are stored in `config/crd/bases`. Both resources are in
 `rhaf.ai.redhat.com/v1alpha1` and provide a `status` subresource.
 `RHAFPortalCore` is cluster-scoped.
-A namespaced `RHAFMCPServer` declares an existing endpoint by address.
-`spec.namespaceBase` accepts 1–51 lowercase letters, digits,
-or hyphens, without an edge hyphen. Its status conditions distinguish
-configuration validity, registration, freshness, upstream availability,
-presentation readiness, and optional OLS readiness.
 
 The linter enables all linters with explicit exclusions in `.golangci.yml`.
 `make check` runs the linter and `govulncheck`. `make fmt` applies gofmt and
 goimports formatting. Quality targets install pinned tools in the ignored
 `bin/` directory on first use. They require network access.
 
-## Install Core
+## Install RHAF Portal Core
 
-Install one operator release per cluster. The release namespace contains
-the operator and the Core workload, including its PVC and any referenced ConfigMap.
+Install one operator per cluster. The namespace contains
+the operator and the Core workload.
 The chart grants the operator cluster-wide access to the RHAF APIs and limits
-workload permissions to the release namespace. It creates the shared
-`rhaf-portal-operator` leader election Lease in `kube-system` and grants the
-operator access to that Lease. The account that installs the chart needs
-permission to create the cluster-scoped resources and the Lease and its RBAC
-in `kube-system`. Give permission to create or modify `RHAFPortalCore` only to
-trusted administrators because it specifies the Core image.
+workload permissions to the release namespace. The operator creates its
+`rhaf-portal-operator` leader election Lease and records leadership Events in
+its pod namespace. Give permission to create or modify `RHAFPortalCore` only
+to trusted administrators because it specifies the Core image.
+
+The chart requires Kubernetes 1.30 or later and supports OpenShift 4.22 or
+later. A fixed `ClusterRoleBinding` reserves the
+operator Deployment name and release namespace in its immutable role reference.
+A validating admission policy uses that reservation to reject a second Deployment
+labeled `app.kubernetes.io/name=rhaf-portal-operator`, including copies submitted
+directly to the Kubernetes API. The installer needs permission to create the
+admission policy and binding. On first install it also needs to list Deployments
+across namespaces so the chart can detect an operator from an earlier release.
 
 Install the operator in a new cluster with Helm. Set the image to a
 cluster-scoped operator build that your cluster can pull:
@@ -65,9 +67,11 @@ helm install rhaf-portal-operator charts/rhaf-portal-operator \
   --set-string image=REGISTRY/REPOSITORY:TAG
 ```
 
-To upgrade an already cluster-scoped release, apply the current CRDs with
-`kubectl apply --server-side -f config/crd/bases/` before you run
-`helm upgrade`. Helm installs the CRDs only on the first installation.
+This release supports fresh installations only. Before reinstalling, remove the
+previous operator release (including any custom-named Deployment) and prune
+its resources and RHAF CRDs. Deleting a CRD also deletes its custom resources.
+In-place upgrades and migration of existing resources are outside the supported
+installation workflow.
 
 To use a Wanaku bootstrap configuration, create the ConfigMap in the release
 namespace:
@@ -91,8 +95,15 @@ spec:
     size: 100Mi          # default
   management:
     port: 8080           # default
+    ingress:
+      enabled: true      # access from outside cluster
+      hosts:
+        - rhaf-mgmt.192.168.39.162.nip.io
   mcp:
     port: 8081           # default
+    ingress:
+      hosts:
+        - rhaf-mcp.192.168.39.162.nip.io
   wanakuConfig:          # optional
     configMapRef:
       name: wanaku
@@ -108,9 +119,52 @@ The operator creates these resources in its own namespace:
 | Service | `rhaf-core-management` | Port `management`. |
 | Service | `rhaf-core-mcp` | Port `mcp`. |
 
+Helm installs the operator Deployment, its pod template, and chart resources with
+`app.kubernetes.io/managed-by=Helm` and `app.kubernetes.io/part-of=rhaf-portal`.
+The operator labels each `RHAFPortalCore` and `RHAFMCPServer` instance during
+reconciliation. These custom resources, the Core Deployment, pods, Services,
+Ingresses, data PVC, and operator leader election Lease carry `app.kubernetes.io/managed-by=rhaf-portal-operator` and
+`app.kubernetes.io/part-of=rhaf-portal`.
+
 Core listens on `0.0.0.0` at the configured ports. The management and MCP ports
 must be different. The probes use `GET /healthz` on the management port. The
-operator creates no Route or Ingress.
+operator exposes both Services through HTTPS ingress by default.
+
+### Portal Core ingress
+
+Configure ingress independently under `spec.mcp.ingress` and
+`spec.management.ingress`. Both default to enabled. MCP routes to the
+`rhaf-core-mcp` Service and management routes to `rhaf-core-management`.
+The management API has no caller authentication. Set
+`spec.management.ingress.enabled: false` to keep it internal.
+
+Specify an `ingress` block for each listener. Each enabled Ingress requires at
+least one DNS name in `hosts`. Use distinct hosts for the two Services on the
+same ingress class. On Minikube, point those names at the ingress address. On
+OpenShift, choose names under the cluster ingress domain to use its default
+wildcard certificate.
+
+Each Ingress uses its Service's named port. Omit `className` to use the cluster
+default and omit `tls` to use the ingress controller's default certificate.
+
+To override the certificate, create a `kubernetes.io/tls` Secret in the Core
+workload namespace and set its matching hosts:
+
+```yaml
+spec:
+  mcp:
+    ingress:
+      hosts:
+        - mcp.example.com
+      tls:
+        secretName: rhaf-mcp-tls
+  management:
+    ingress:
+      enabled: false
+```
+
+Set either Ingress's `enabled` field to `false` to remove that Ingress. Check
+`IngressConfigured` for MCP and `ManagementIngressConfigured` for management.
 
 Core runs as a non-root user. The pod uses a `RuntimeDefault` seccomp profile,
 a read-only root filesystem, no Linux capabilities, no privilege escalation, and
@@ -125,14 +179,41 @@ spec:
     fsGroup: 1001
 ```
 
-The management API has no caller authentication. Any pod that can reach the
-`rhaf-core-management` Service can use it. Restrict access with a NetworkPolicy
-if other workloads share the namespace or cluster network.
+Any pod that can reach the `rhaf-core-management` Service can use the management
+API. Restrict access with a NetworkPolicy if other workloads share the namespace
+or cluster network.
 
 `spec.wanakuConfig` mounts one ConfigMap key read-only and passes it to Core
 with `--wanaku-config`. A change to the key content restarts Core. If the
 ConfigMap or key does not exist, the operator does not create or update the
 Deployment and sets `ConfigValid` to `False`.
+
+Set `spec.env`, `spec.podLabels`, and `spec.podAnnotations` to configure the Core
+pod:
+
+```yaml
+spec:
+  image: quay.io/rhaf-ai/rhaf-portal-core:latest
+  env:
+    - name: RUST_LOG
+      value: info
+    - name: KAFKA_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: kafka-mcp
+          key: token
+  podLabels:
+    team.example.com/owner: platform
+  podAnnotations:
+    team.example.com/runbook: https://example.com/runbooks/rhaf
+```
+
+List environment variables in the order that Kubernetes should expand them.
+Use `valueFrom` to reference a Secret or ConfigMap in the Core workload
+namespace. Edit or remove these fields through the custom resource to roll out
+the updated Core pod. Operator-managed labels, including the Service selector
+labels, take precedence. Kubernetes manages `pod-template-hash`, and the
+operator manages `rhaf.ai.redhat.com/wanaku-config-hash`.
 
 Only one Core installation can run in the cluster. The current workload owner
 stays active. If no installation owns the workload, the oldest Core resource
@@ -145,7 +226,13 @@ The `CoreAvailable` condition reports Core readiness. While Core is not ready,
 it reports the container failure reason, such as `CrashLoopBackOff`, or the
 `ReconcileError` reason when the operator cannot apply a resource.
 
-The operator creates the PVC once and does not change it later. When you delete
+The operator's debug logs show the Core generation being reconciled and changes
+to its Deployment, Services, data PVC, and Ingresses. For both `RHAFPortalCore`
+and `RHAFMCPServer`, a change to a failure condition produces an error log
+after the status update succeeds. Expected waits and recovery appear at debug
+level. A retry with the same condition does not repeat the condition log.
+
+The operator reconciles the labels on the data PVC and retains its storage settings. When you delete
 the `RHAFPortalCore`, Kubernetes deletes the Deployment and Services. The PVC
 stays. Delete the PVC manually to remove Core data.
 
@@ -175,6 +262,69 @@ spec:
 ```
 
 Endpoint registration reconciliation follows in a later task.
+
+## Register an MCP endpoint
+
+Create the endpoint resource in the namespace that owns the MCP declaration.
+Core must be able to reach the address from its pod.
+
+```yaml
+apiVersion: rhaf.ai.redhat.com/v1alpha1
+kind: RHAFMCPServer
+metadata:
+  name: kafka-dev-mcp
+  namespace: kafka-dev-environment
+spec:
+  address: http://kafka-mcp.kafka-dev.svc:8080/mcp
+  namespaceBase: kafka-dev
+  labels:
+    rhaf.portal/product-id: kafka
+```
+
+For an authenticated endpoint, add the binding IDs to `spec`:
+
+```yaml
+  credentialBindings:
+    discovery: kafka-token
+    invocation: kafka-token
+```
+
+Load the binding definitions in the Core configuration before you use their
+IDs. Existing `discoveryCredentialBindingID` and
+`invocationCredentialBindingID` fields are also accepted. If you supply a
+binding in both forms, use the same ID for that binding.
+
+The operator uses `metadata.name` as the Core forward name. Forward names are
+unique across the Core installation, including declarations in different
+Kubernetes namespaces. The operator reserves labels with the prefixes
+`rhaf.operator/` and `rhaf.internal/`.
+
+Read the `Registered` condition to check if Core has applied the declaration.
+Matching configurations require no replacement or rediscovery, even when Core
+reports that the upstream is unavailable. For an active forward with the same
+name and namespace base, the operator reconciles the declared configuration
+and source labels even if the forward was registered manually or by another
+declaration. Use distinct names across Kubernetes namespaces to avoid replacing
+another declaration’s forward. A different namespace base produces an
+`ImmutableNamespaceBase` condition reason and the operator skips replacement.
+Endpoint deletion cleanup and periodic status refresh are tracked separately.
+
+### Verify the lifecycle API
+
+The operator uses the
+[Core lifecycle contract](https://github.com/rhaf-ai/rhaf-portal-core/blob/05ba96e38b7873af60ded48584f2bcecfeb750dd/crates/rhaf-api/openapi.json).
+The Go tests simulate its responses. To test create, read, and replacement
+against a real implementation, start a disposable Core instance with the
+lifecycle routes enabled. Provide an MCP endpoint that Core can reach:
+
+```bash
+RHAF_CORE_INTEGRATION_URL=http://127.0.0.1:8080 \
+RHAF_MCP_INTEGRATION_ADDRESS=http://mcp-fixture:8080/mcp \
+  go test ./controllers -run '^TestCoreLifecycleIntegration$' -count=1 -v
+```
+
+The test leaves a uniquely named forward in Core. Discard the test instance
+and its data after the check.
 
 ## Container images
 
@@ -354,7 +504,7 @@ deployed, they restart the operator Deployment, so that the pod uses the new
 image. The Minikube target uses `kubectl` for the restart. The OpenShift targets
 use `oc`. Set `KUBECTL` or `OC` to use a different command.
 
-Both targets install the CRDs, RBAC, leader election Lease, and a single manager
+Both targets install the CRDs, RBAC, singleton admission policy and binding, and a single manager
 Deployment through the chart in `charts/rhaf-portal-operator`. The packaged
 installation bundle is tracked in issue #8.
 

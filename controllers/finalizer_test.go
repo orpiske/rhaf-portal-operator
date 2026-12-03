@@ -4,6 +4,8 @@
 package controllers
 
 import (
+	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestReconcileFinalizer(t *testing.T) {
@@ -35,7 +39,7 @@ func TestReconcileFinalizer(t *testing.T) {
 		if err := kubeClient.Get(t.Context(), client.ObjectKey{Name: core.Name}, actual); err != nil {
 			t.Fatalf("get core: %v", err)
 		}
-		if !containsString(actual.Finalizers, finalizerName) {
+		if !slices.Contains(actual.Finalizers, finalizerName) {
 			t.Fatalf("finalizers = %v, want %q", actual.Finalizers, finalizerName)
 		}
 	})
@@ -63,10 +67,64 @@ func TestReconcileFinalizer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get server after deletion: %v", err)
 		}
-		if containsString(actual.Finalizers, finalizerName) {
+		if slices.Contains(actual.Finalizers, finalizerName) {
 			t.Fatalf("finalizers = %v, do not want %q", actual.Finalizers, finalizerName)
 		}
 	})
+}
+
+func TestReconcilersMaintainCustomResourceLabels(t *testing.T) {
+	for _, resource := range []client.Object{
+		testCore(),
+		&rhafv1alpha1.RHAFMCPServer{Name: "server", Namespace: "tools"},
+	} {
+		t.Run(resource.GetName(), func(t *testing.T) {
+			resource.SetFinalizers([]string{"example.com/other"})
+			ctx := t.Context()
+			metadataUpdates := 0
+			kube := fake.NewClientBuilder().WithScheme(coreTestScheme(t)).
+				WithObjects(resource).WithStatusSubresource(resource).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						metadataUpdates++
+						return c.Update(ctx, obj, opts...)
+					},
+				}).Build()
+			var r reconcile.Reconciler
+			switch resource.(type) {
+			case *rhafv1alpha1.RHAFPortalCore:
+				r = &RHAFPortalCoreReconciler{Client: kube, APIReader: kube, WorkloadNamespace: "test"}
+			case *rhafv1alpha1.RHAFMCPServer:
+				r = &RHAFMCPServerReconciler{Client: kube, APIReader: kube, WorkloadNamespace: "test"}
+			}
+
+			reconcileAndRead := func() {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, requestFor(resource)); err != nil {
+					t.Fatal(err)
+				}
+				if err := kube.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
+					t.Fatal(err)
+				}
+				assertOperatorLabels(t, resource.GetName(), resource.GetLabels())
+			}
+			reconcileAndRead()
+			resource.SetLabels(map[string]string{"team": "portal", "app.kubernetes.io/managed-by": "stale"})
+			if err := kube.Update(ctx, resource); err != nil {
+				t.Fatal(err)
+			}
+			reconcileAndRead()
+			if resource.GetLabels()["team"] != "portal" || !slices.Contains(resource.GetFinalizers(), "example.com/other") ||
+				!slices.Contains(resource.GetFinalizers(), finalizerName) {
+				t.Fatalf("unexpected metadata after repair: labels %v, finalizers %v", resource.GetLabels(), resource.GetFinalizers())
+			}
+			before := metadataUpdates
+			reconcileAndRead()
+			if metadataUpdates != before {
+				t.Fatal("unchanged reconciliation rewrote resource metadata")
+			}
+		})
+	}
 }
 
 func requestFor(object client.Object) ctrl.Request {

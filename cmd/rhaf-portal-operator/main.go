@@ -15,6 +15,7 @@ import (
 	"github.com/rhaf-ai/rhaf-portal-operator/controllers"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,7 +35,7 @@ func main() {
 
 	namespace := os.Getenv("POD_NAMESPACE")
 	if namespace == "" {
-		namespace = "rhaf-system"
+		printIfError(errors.New("POD_NAMESPACE must contain the operator pod namespace"))
 	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zap.Options{Development: true})))
@@ -49,13 +50,14 @@ func main() {
 		Scheme:                     scheme,
 		LeaderElection:             true,
 		LeaderElectionID:           "rhaf-portal-operator",
-		LeaderElectionNamespace:    "kube-system",
 		LeaderElectionResourceLock: "leases",
+		LeaderElectionLabels:       controllers.OperatorLabels(),
 		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 			&appsv1.Deployment{}:            workloadCache,
 			&corev1.Service{}:               workloadCache,
 			&corev1.PersistentVolumeClaim{}: workloadCache,
 			&corev1.ConfigMap{}:             workloadCache,
+			&networkingv1.Ingress{}:         workloadCache,
 		}},
 		Metrics:                metricsserver.Options{BindAddress: metricsAddress},
 		HealthProbeBindAddress: probeAddress,
@@ -66,7 +68,9 @@ func main() {
 	printIfError((&controllers.RHAFPortalCoreReconciler{
 		Client: manager.GetClient(), APIReader: manager.GetAPIReader(), WorkloadNamespace: namespace,
 	}).SetupWithManager(manager))
-	printIfError((&controllers.RHAFMCPServerReconciler{Client: manager.GetClient()}).SetupWithManager(manager))
+	printIfError((&controllers.RHAFMCPServerReconciler{
+		Client: manager.GetClient(), APIReader: manager.GetAPIReader(), WorkloadNamespace: namespace,
+	}).SetupWithManager(manager))
 	printIfError(manager.AddHealthzCheck("healthz", healthz.Ping))
 	printIfError(manager.AddReadyzCheck("leader", func(_ *http.Request) error {
 		select {
